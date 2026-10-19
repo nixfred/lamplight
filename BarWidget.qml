@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // A lit dot in the lamp's real colour.
@@ -27,14 +28,14 @@ BarWidget {
   readonly property bool showMode: String(setting("showMode", true)) !== "false"
   readonly property bool glow: String(setting("glow", true)) !== "false"
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
 
   // Unreachable or off both mean "no light", and both should read as a dead
   // dot rather than as a colour the lamp is not actually showing.
   readonly property color dotColor: {
     if (!reachable || !lampOn) return Util.alpha(foreground, 0.30)
     var c = svc && svc.lampColor ? svc.lampColor : ""
-    return c ? c : Color.accent
+    return c ? c : Commons.Color.accent
   }
 
   // One unique letter per mode. Two bugs lived here: workspace and weather

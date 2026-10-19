@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Everything on one screen. No Flickable, no ScrollView, nothing that hides a
@@ -25,7 +26,7 @@ Panel {
   required property var widget
   readonly property var svc: widget.svc
 
-  readonly property color foreground: widget.bar ? widget.bar.foreground : Color.foreground
+  readonly property color foreground: widget.bar ? widget.bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.5)
   readonly property color faint: Util.alpha(foreground, 0.10)
   readonly property string fontFamily: widget.bar ? widget.bar.fontFamily : Style.font.family
@@ -83,7 +84,7 @@ Panel {
             width: Style.space(14); height: width; radius: width / 2
             border.width: 0
             color: panel.reachable && svc && svc.lampOn
-                   ? (svc.lampColor ? svc.lampColor : Color.accent)
+                   ? (svc.lampColor ? svc.lampColor : Commons.Color.accent)
                    : Util.alpha(panel.foreground, 0.3)
             Behavior on color { ColorAnimation { duration: 400 } }
           }
@@ -147,8 +148,8 @@ Panel {
               implicitHeight: Style.space(72)
               radius: Style.space(8)
               border.width: active ? 2 : 1
-              border.color: active ? Color.accent : panel.faint
-              color: active ? Util.alpha(Color.accent, 0.14) : "transparent"
+              border.color: active ? Commons.Color.accent : panel.faint
+              color: active ? Util.alpha(Commons.Color.accent, 0.14) : "transparent"
 
               ColumnLayout {
                 anchors.fill: parent
@@ -325,8 +326,8 @@ Panel {
               implicitHeight: Style.space(28)
               radius: Style.space(6)
               border.width: 1
-              border.color: sel ? Color.accent : panel.faint
-              color: sel ? Util.alpha(Color.accent, 0.16) : "transparent"
+              border.color: sel ? Commons.Color.accent : panel.faint
+              color: sel ? Util.alpha(Commons.Color.accent, 0.16) : "transparent"
               Text {
                 anchors.centerIn: parent
                 text: modelData
