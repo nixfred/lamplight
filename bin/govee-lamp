@@ -36,6 +36,12 @@ import urllib.request
 CONFIG = os.path.expanduser("~/.config/govee-lamp.json")
 THEME_DIR = os.path.expanduser("~/.local/state/omarchy/current/theme")
 STATE_DIR = os.path.expanduser("~/.local/state/govee-lamp")
+# Persistent lamplight state that must survive a reboot (/run does not).
+LAMPLIGHT_STATE = os.path.expanduser("~/.local/state/lamplight")
+BRIGHTNESS_FILE = os.path.join(LAMPLIGHT_STATE, "brightness")
+# Brightness schedule (Fred, Dec 16, 2026): 5% from 23:00, 100% from 08:00.
+DIM_HOUR, BRIGHT_HOUR = 23, 8
+DIM_LEVEL, BRIGHT_LEVEL = 5, 100
 PIDFILE = os.path.join(STATE_DIR, "daemon.pid")
 
 MULTICAST = "239.255.255.250"
@@ -50,6 +56,14 @@ MAX_HZ = 20.0
 AMBIENT_CYCLE_DEFAULT = 15.0
 AMBIENT_CYCLE_MIN = 5.0
 AMBIENT_CYCLE_MAX = 60.0
+
+
+def log(msg):
+    """One line to stdout, which systemd puts in the journal for the service."""
+    try:
+        print("lamplight: " + msg, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------- config
@@ -202,8 +216,17 @@ def _clear_status_cache():
         pass
 
 
+_LAST_PALETTE = {}
+
+
 def load_palette():
-    """Read the active Omarchy theme's colors.toml into {name: (r,g,b)}."""
+    """Read the active Omarchy theme's colors.toml into {name: (r,g,b)}.
+
+    omarchy-theme-set does `rm -rf current/theme` then `mv next-theme current/theme`,
+    so for a moment colors.toml does not exist. Returning {} then made every
+    effect fall back to the default blue. Keep the last good palette instead.
+    """
+    global _LAST_PALETTE
     palette = {}
     try:
         for line in open(os.path.join(THEME_DIR, "colors.toml")):
@@ -220,7 +243,10 @@ def load_palette():
                 palette[key.strip()] = hex_rgb(val)
     except OSError:
         pass
-    return palette
+    if palette:
+        _LAST_PALETTE = palette
+        return palette
+    return dict(_LAST_PALETTE)
 
 
 PREFERRED = ("accent", "blue", "magenta", "cyan", "green", "yellow", "orange", "red")
@@ -350,11 +376,54 @@ def theme_name():
 
 
 def theme_stamp():
-    """Cheap change-detector so a long-running effect can follow theme switches."""
+    """Cheap change-detector so a long-running effect can follow theme switches.
+
+    None means colors.toml is missing right now (theme swap in progress):
+    callers treat that as "no change" and keep showing what they have.
+    """
     try:
         return os.stat(os.path.join(THEME_DIR, "colors.toml")).st_mtime
     except OSError:
-        return 0
+        return None
+
+
+class ThemeWatch:
+    """Debounced theme-change detector.
+
+    Reports a new stamp only once it has stayed the same for `settle` seconds
+    and colors.toml is readable, so a poll that lands mid-swap, or a theme
+    directory still being written, never applies a half-written palette.
+    """
+
+    def __init__(self, settle=1.0):
+        self.settle = settle
+        self.applied = None
+        self.candidate = None
+        self.since = 0.0
+        self.started = False
+
+    def changed(self):
+        stamp = theme_stamp()
+        if stamp is None:
+            self.candidate = None
+            return False
+        if not self.started:
+            self.started = True
+            self.applied = stamp
+            load_palette()
+            return True
+        if stamp == self.applied:
+            self.candidate = None
+            return False
+        now = time.time()
+        if stamp != self.candidate:
+            self.candidate, self.since = stamp, now
+            return False
+        if now - self.since < self.settle:
+            return False
+        self.applied = stamp
+        self.candidate = None
+        return True
 
 
 # ---------------------------------------------------------------- transport
@@ -589,6 +658,55 @@ def device_list(cfg):
     return [d for d in devs if d.get("enabled", True) and d.get("ip")]
 
 
+REDISCOVER_EVERY = 300.0
+
+
+def rediscover_fleet(lamp, cfg):
+    """Find configured devices that moved to a new DHCP address.
+
+    Only runs when a device failed to answer devStatus at its configured IP.
+    Matches the scan reply's device id to the configured device_id, uses the
+    new IP for this process, and saves it to the config. Rate limited.
+    """
+    now = time.time()
+    if now - lamp._last_rediscover < REDISCOVER_EVERY:
+        return False
+    lamp._last_rediscover = now
+    try:
+        found = discover(cfg, timeout=4)
+    except OSError as exc:
+        log("rediscover scan failed: %s" % exc)
+        return False
+    by_id = {}
+    for ip, info in found.items():
+        dev_id = str(info.get("device", "")).upper()
+        if dev_id:
+            by_id[dev_id] = info.get("ip") or ip
+    changed = False
+    disk = load_config()
+    for d in lamp.devices:
+        want = str(getattr(d, "device_id", "") or "").upper()
+        new_ip = by_id.get(want)
+        if not want or not new_ip or new_ip == d.ip:
+            continue
+        if d.status(timeout=1.5):
+            continue  # still answers at the configured IP
+        log("%s moved: %s -> %s (matched device id %s)" % (d.name, d.ip, new_ip, want))
+        d.ip = new_ip
+        changed = True
+        for entry in disk.get("devices", []) or []:
+            if str(entry.get("device_id", "")).upper() == want:
+                entry["ip"] = new_ip
+        if str(disk.get("device_id", "")).upper() == want:
+            disk["ip"] = new_ip
+    if changed:
+        try:
+            save_config(disk)
+        except OSError as exc:
+            log("could not save new IP: %s" % exc)
+    return changed
+
+
 class Lamp:
     """The fleet, addressed as if it were one lamp.
 
@@ -604,6 +722,8 @@ class Lamp:
                         for d in device_list(cfg)]
         for dev, d in zip(self.devices, device_list(cfg)):
             dev.device_id = d.get("device_id")
+            dev.owner = self
+        self._last_rediscover = 0.0
         # Fall back to the legacy single device so a half-written config still lights up.
         if not self.devices and cfg.get("ip"):
             self.devices = [Device(cfg)]
@@ -640,6 +760,20 @@ class Lamp:
                 return st
         return None
 
+    def live_colors(self, timeout=2):
+        """Each device's current colour from devStatus, None where it did not answer."""
+        out = []
+        for d in self.devices:
+            st = d.status(timeout=timeout)
+            c = (st or {}).get("color")
+            if isinstance(c, dict):
+                out.append((int(c.get("r", 0)), int(c.get("g", 0)), int(c.get("b", 0))))
+            else:
+                out.append(None)
+        if any(x is None for x in out):
+            rediscover_fleet(self, self.cfg)
+        return out
+
     def statuses(self, timeout=2):
         """(name, ip, state, error) per device; error says why state is None."""
         return [(d.name, d.ip, d.status(timeout=timeout), d.last_error)
@@ -666,7 +800,10 @@ class Lamp:
         targets = list(targets)[:n]
         if starts is None:
             starts = [d._last_rgb for d in self.devices]
-        starts = [s if s is not None else (0, 0, 0) for s in starts[:n]]
+        starts = list(starts[:n]) + [None] * max(0, n - len(starts))
+        # A device whose current colour is unknown jumps straight to its target
+        # rather than fading up from black.
+        starts = [s if s is not None else tuple(g) for s, g in zip(starts, targets)]
         if ms <= 0:
             self.colors(targets, force=True)
             return
@@ -1352,6 +1489,15 @@ def cmd_mode(cfg, args):
 def cmd_run(cfg, args):
     """What the systemd unit runs: dispatch on the persisted mode."""
     mode = cfg.get("mode", "theme")
+    if mode != "off":
+        # Fred wants the schedule to hold across restarts and reboots: timers
+        # have Persistent=false, so a reboot can skip 23:00 or 08:00.
+        try:
+            want = scheduled_brightness()
+            Lamp(cfg).brightness(want, force=True)
+            write_brightness_level(want, "service start, scheduled")
+        except Exception as exc:  # noqa: BLE001
+            log("could not restore scheduled brightness: %s" % exc)
     if mode == "off":
         Lamp(cfg).power(False)
         return 0
@@ -1360,12 +1506,13 @@ def cmd_run(cfg, args):
         # the theme-set hook never fires.
         claim()
         lamp = Lamp(cfg)
-        stamp = None
+        watch = ThemeWatch()
         while True:
-            if stamp != theme_stamp():
-                stamp = theme_stamp()
-                lamp.fade(theme_color(), 1200)
-            time.sleep(2)
+            if watch.changed():
+                rgb = theme_color()
+                lamp.fade(rgb, 1200)
+                log("theme %s -> %s" % (theme_name(), rgb_hex(rgb)))
+            time.sleep(1)
     handler = {
         "mix": cmd_mix_mode,
         "ambient": cmd_ambient, "workspace": cmd_workspace,
@@ -2227,6 +2374,38 @@ def cmd_workspace(cfg, args):
         time.sleep(1)
 
 
+# Gentle check that the lights still show the mix: one devStatus per device
+# every 5 minutes. A mismatch must be seen twice in a row before a resend, so a
+# light mid-transition or a dropped reply never causes a needless write.
+VERIFY_EVERY = 300.0
+
+
+def verify_mix(lamp, cfg, shown, mismatch):
+    if not shown:
+        return
+    live = lamp.live_colors(timeout=2)
+    for d, want, got in zip(lamp.devices, shown, live):
+        if got is None:
+            log("verify: %s (%s) did not answer devStatus" % (d.name, d.ip))
+            mismatch[d.ip] = 0
+            continue
+        if max(abs(a - b) for a, b in zip(got, want)) <= 3:
+            mismatch[d.ip] = 0
+            continue
+        mismatch[d.ip] = mismatch.get(d.ip, 0) + 1
+        if mismatch[d.ip] >= 2:
+            log("verify: %s shows %s, expected %s; resending" % (
+                d.name, rgb_hex(got), rgb_hex(want)))
+            try:
+                d.color(want, force=True)
+            except OSError as exc:
+                log("verify: resend to %s failed: %s" % (d.name, exc))
+            mismatch[d.ip] = 0
+        else:
+            log("verify: %s shows %s, expected %s; will recheck" % (
+                d.name, rgb_hex(got), rgb_hex(want)))
+
+
 def cmd_mix_mode(cfg, args):
     """Every device wears a different theme colour, together.
 
@@ -2240,16 +2419,35 @@ def cmd_mix_mode(cfg, args):
     if not lamp.devices:
         print("no devices configured; run: govee-lamp devices scan", file=sys.stderr)
         return 1
-    stamp = None
+    watch = ThemeWatch()
+    key = None
     shown = None
+    first = True
+    verified = time.time()
+    mismatch = {}
     while True:
         idx = int(cfg_value(cfg, "mix_index", 0))
-        now = (theme_stamp(), idx, len(lamp.devices))
-        if now != stamp:
-            stamp = now
+        theme_changed = watch.changed()
+        now = (watch.applied, idx, len(lamp.devices))
+        if theme_changed or now != key:
+            why = "start" if first else ("theme %s" % theme_name() if theme_changed else "mix %d" % idx)
+            key = now
             targets = mix_colors(len(lamp.devices), idx)
-            lamp.fade_multi(targets, ms, starts=shown)
+            if first:
+                # Start from what the lights actually show, never from black.
+                starts = lamp.live_colors()
+                first = False
+            else:
+                starts = shown
+            lamp.fade_multi(targets, ms, starts=starts)
             shown = targets
+            log("%s: mix %d -> %s" % (why, idx, " ".join(
+                "%s=%s" % (d.name, rgb_hex(c)) for d, c in zip(lamp.devices, targets))))
+            verified = time.time()
+            mismatch = {}
+        elif time.time() - verified >= VERIFY_EVERY:
+            verified = time.time()
+            verify_mix(lamp, cfg, shown, mismatch)
         time.sleep(0.5)
 
 
@@ -2526,13 +2724,24 @@ def cmd_theme(cfg, args):
     # just make two writers fight over the lamp.
     if daemon_pid() and "--force" not in args:
         return 0
-    rgb = theme_color()
     ms = int(_num(_opt(args, "--ms", 900), 900))
     lamp = Lamp(cfg)
     if cfg.get("brightness"):
         lamp.brightness(int(_num(cfg["brightness"], 100)))
+    if cfg.get("mode", "theme") == "mix" and lamp.devices:
+        idx = int(_num(cfg.get("mix_index", 0), 0))
+        targets = mix_colors(len(lamp.devices), idx)
+        lamp.fade_multi(targets, ms, starts=lamp.live_colors())
+        _clear_status_cache()
+        msg = "theme %s -> mix %d: %s" % (theme_name(), idx, " ".join(
+            rgb_hex(c) for c in targets))
+        log(msg)
+        print(msg)
+        return 0
+    rgb = theme_color()
     lamp.fade(rgb, ms)
     _clear_status_cache()
+    log("theme %s -> %s" % (theme_name(), rgb_hex(rgb)))
     print("theme %s -> %s" % (theme_name(), rgb_hex(rgb)))
     return 0
 
@@ -2549,13 +2758,97 @@ def cmd_color(cfg, args):
     return 0
 
 
+def scheduled_brightness(now=None):
+    """Brightness the schedule wants at this time of day."""
+    hour = time.localtime(now if now is not None else time.time()).tm_hour
+    return BRIGHT_LEVEL if BRIGHT_HOUR <= hour < DIM_HOUR else DIM_LEVEL
+
+
+def read_brightness_level():
+    try:
+        with open(BRIGHTNESS_FILE) as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def write_brightness_level(value, source):
+    try:
+        os.makedirs(LAMPLIGHT_STATE, exist_ok=True)
+        tmp = "%s.%d.tmp" % (BRIGHTNESS_FILE, os.getpid())
+        with open(tmp, "w") as fh:
+            fh.write("%d\n" % int(value))
+        os.replace(tmp, BRIGHTNESS_FILE)
+    except OSError as exc:
+        log("could not save brightness level: %s" % exc)
+    # Keep the K3 F5/F6 runtime file in step when it exists or can be created.
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if rt and os.path.isdir(rt):
+        try:
+            with open(os.path.join(rt, "k3-govee-level"), "w") as fh:
+                fh.write("%d\n" % int(value))
+        except OSError:
+            pass
+    log("brightness %d (%s)" % (int(value), source))
+
+
+def apply_brightness(cfg, value, source):
+    value = int(max(1, min(100, int(value))))
+    Lamp(cfg).brightness(value, force=True)
+    write_brightness_level(value, source)
+    _clear_status_cache()
+    return value
+
+
+def live_brightness(cfg):
+    """Current brightness reported by the first device that answers."""
+    for d in Lamp(cfg).devices:
+        st = d.status(timeout=2)
+        if st and "brightness" in st:
+            try:
+                return int(st["brightness"])
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
 def cmd_brightness(cfg, args):
     if not args:
-        print("usage: govee-lamp brightness 0-100", file=sys.stderr)
+        print("usage: govee-lamp brightness 0-100 | step <+N|-N> | schedule | restore",
+              file=sys.stderr)
         return 2
-    Lamp(cfg).brightness(int(args[0]), force=True)
-    _clear_status_cache()
-    print("brightness %s" % args[0])
+    if args[0] == "schedule":
+        print(scheduled_brightness())
+        return 0
+    if args[0] == "restore":
+        want = scheduled_brightness()
+        apply_brightness(cfg, want, "restore scheduled")
+        print("brightness %d" % want)
+        return 0
+    if args[0] == "step":
+        if len(args) < 2:
+            print("usage: govee-lamp brightness step <+N|-N>", file=sys.stderr)
+            return 2
+        delta = int(_num(args[1], 0))
+        base = read_brightness_level()
+        source = "step %+d from saved" % delta
+        if base is None:
+            base = live_brightness(cfg)
+            source = "step %+d from light" % delta
+        if base is None:
+            base = scheduled_brightness()
+            source = "step %+d from schedule" % delta
+        value = max(DIM_LEVEL, min(100, base + delta))
+        apply_brightness(cfg, value, source)
+        print("brightness %d" % value)
+        return 0
+    try:
+        value = int(args[0])
+    except ValueError:
+        print("brightness must be 0-100", file=sys.stderr)
+        return 2
+    value = apply_brightness(cfg, value, "set")
+    print("brightness %d" % value)
     return 0
 
 

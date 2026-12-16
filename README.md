@@ -274,3 +274,20 @@ and `govee-lamp devices` mark it UNRESOLVED with the resolver's error, and
   `hasVisualContent: true`.
 - Font tokens are `Style.font.bodySmall` / `.body` / `.subtitle` — there is no
   `Style.font.size.*`.
+
+## Brightness schedule (Dec 16, 2026)
+
+Fred wants the lights dimmed to 5% at 23:00 and back to 100% at 08:00.
+`systemd/govee-lamp-dim.timer` and `systemd/govee-lamp-bright.timer` carry
+those times. The timers are `Persistent=false`, so `govee-lamp run` also
+restores the scheduled brightness every time the service starts (after a
+reboot, for example).
+
+The current level is saved in `~/.local/state/lamplight/brightness`, which
+survives a reboot, and mirrored to `$XDG_RUNTIME_DIR/k3-govee-level` for the
+K3 F5/F6 keys. `govee-lamp brightness step +10|-10` steps from the saved
+level, or from the light's own devStatus brightness when nothing is saved.
+Every brightness change is logged as `lamplight: brightness N (source)`.
+
+`prefer_cloud` in `~/.config/govee-lamp.json` is unused: no code reads it.
+Theme changes always go over the LAN API.
