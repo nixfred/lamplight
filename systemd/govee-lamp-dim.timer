@@ -1,0 +1,11 @@
+[Unit]
+Description=Dim Govee office lights at 23:00 (5%)
+
+[Timer]
+OnCalendar=*-*-* 23:00:00
+AccuracySec=1min
+Persistent=false
+Unit=govee-lamp-brightness@5.service
+
+[Install]
+WantedBy=timers.target

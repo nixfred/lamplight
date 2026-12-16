@@ -1,0 +1,11 @@
+[Unit]
+Description=Set Govee office lights to full brightness at 08:00 (100%)
+
+[Timer]
+OnCalendar=*-*-* 08:00:00
+AccuracySec=1min
+Persistent=false
+Unit=govee-lamp-brightness@100.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,6 @@
+[Unit]
+Description=Set Govee office lights brightness to %i%%
+
+[Service]
+Type=oneshot
+ExecStart=/home/pi/.local/bin/govee-lamp brightness %i
