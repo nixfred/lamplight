@@ -260,6 +260,34 @@ class TransportTests(unittest.TestCase):
         self.respond([(self.server, reply("devStatus", STATUS))])
         self.assertEqual(lamp.discover({}, timeout=0.05), {})
 
+    def test_json_caches_primary_status_until_cleared_or_fresh(self):
+        cfg = {"devices": [{"name": "desk", "ip": "127.0.0.1"}]}
+        self.respond([(self.server, reply("devStatus", STATUS))])
+        out1, out2, out3, out4 = io.StringIO(), io.StringIO(), io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out1):
+            self.assertEqual(lamp.cmd_json(cfg, []), 0)
+        with contextlib.redirect_stdout(out2):
+            self.assertEqual(lamp.cmd_json(cfg, []), 0)
+        self.assertEqual(self.requests, ["devStatus"])
+        self.assertEqual(json.loads(out1.getvalue())["brightness"], 42)
+        self.assertEqual(json.loads(out2.getvalue())["brightness"], 42)
+        with contextlib.redirect_stdout(out3):
+            self.assertEqual(lamp.cmd_json(cfg, ["--fresh"]), 0)
+        self.assertEqual(self.requests, ["devStatus", "devStatus"])
+        lamp._clear_status_cache()
+        with contextlib.redirect_stdout(out4):
+            self.assertEqual(lamp.cmd_json(cfg, []), 0)
+        self.assertEqual(self.requests, ["devStatus", "devStatus", "devStatus"])
+
+    def test_debug_enabled_tracks_debug_on_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.patch("DEBUG_LOG", str(Path(d) / "debug.log"))
+            self.patch("_DEBUG", [None])
+            self.assertFalse(lamp._debug_enabled())
+            (Path(d) / "debug.on").write_text("")
+            self.patch("_DEBUG", [None])
+            self.assertTrue(lamp._debug_enabled())
+
 
 if __name__ == "__main__":
     unittest.main()

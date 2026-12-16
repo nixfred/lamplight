@@ -141,19 +141,63 @@ def hsv_rgb(h, s, v):
 
 DEBUG_LOG = os.path.expanduser("~/.cache/lamplight/debug.log")
 _DEBUG = [None]
+STATUS_CACHE_TTL = 60.0
+
+
+def _debug_enabled():
+    """Return True only while ~/.cache/lamplight/debug.on exists (cached 5s)."""
+    if _DEBUG[0] is None or time.time() - _DEBUG[0][1] > 5:
+        _DEBUG[0] = (os.path.exists(os.path.dirname(DEBUG_LOG) + "/debug.on"),
+                     time.time())
+    return _DEBUG[0][0]
 
 
 def dbg(kind, **kw):
     """JSONL debug trail; on only while ~/.cache/lamplight/debug.on exists."""
-    if _DEBUG[0] is None or time.time() - _DEBUG[0][1] > 5:
-        _DEBUG[0] = (os.path.exists(os.path.dirname(DEBUG_LOG) + "/debug.on"),
-                     time.time())
-    if not _DEBUG[0][0]:
+    if not _debug_enabled():
         return
     try:
         with open(DEBUG_LOG, "a") as f:
             f.write(json.dumps(dict(t=round(time.time(), 2), kind=kind, **kw),
                                default=str) + "\n")
+    except OSError:
+        pass
+
+
+def _status_cache_path():
+    return os.path.join(STATE_DIR, "status-cache.json")
+
+
+def _read_status_cache(ip, ttl=STATUS_CACHE_TTL):
+    """Return (hit, state, error) for a fresh cached primary devStatus probe."""
+    try:
+        with open(_status_cache_path()) as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or data.get("ip") != ip:
+            return False, None, None
+        age = time.time() - float(data.get("t", 0))
+        if 0 <= age < ttl:
+            return True, data.get("state"), data.get("error")
+    except (OSError, ValueError, TypeError):
+        pass
+    return False, None, None
+
+
+def _write_status_cache(ip, state, error):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        path = _status_cache_path()
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w") as fh:
+            json.dump({"t": time.time(), "ip": ip, "state": state, "error": error}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _clear_status_cache():
+    try:
+        os.unlink(_status_cache_path())
     except OSError:
         pass
 
@@ -1298,6 +1342,7 @@ def cmd_mode(cfg, args):
         return 2
     cfg["mode"] = mode
     save_config(cfg)
+    _clear_status_cache()
     subprocess.run(["systemctl", "--user", "restart", UNIT],
                    capture_output=True, timeout=30)
     print("mode %s" % mode)
@@ -1882,7 +1927,7 @@ def cmd_lava(cfg, args):
         if playing and time.time() - stepped >= rotate:
             step, stepped = step + 1, time.time()
             theme_scene_step(cfg, lamp, theme_name(), step)
-        if time.time() - dbg_at >= 5:
+        if _debug_enabled() and time.time() - dbg_at >= 5:
             dbg_at = time.time()
             dbg("state", theme=theme_name(), stamp=theme_stamp(),
                 palette=distinct_colors(), cur=cur,
@@ -2225,6 +2270,7 @@ def cmd_mix(cfg, args):
         return 0
     cfg["mix_index"] = cur
     save_config(cfg)
+    _clear_status_cache()
     n = len(Lamp(cfg).devices) or 4
     print("mix %d of %d: %s" % (cur, total,
           " ".join(rgb_hex(c) for c in mix_colors(n, cur))))
@@ -2366,7 +2412,15 @@ def cmd_json(cfg, args):
         per = fleet.statuses(timeout=2)
     elif fleet.devices:
         d = fleet.devices[0]
-        per = [(d.name, d.ip, d.status(timeout=2), d.last_error)]
+        hit = False
+        st, err = None, None
+        if "--fresh" not in args:
+            hit, st, err = _read_status_cache(d.ip)
+        if not hit:
+            st = d.status(timeout=2)
+            err = d.last_error
+            _write_status_cache(d.ip, st, err)
+        per = [(d.name, d.ip, st, err)]
         per += [(x.name, x.ip, None, None) for x in fleet.devices[1:]]
     else:
         per = []
@@ -2478,6 +2532,7 @@ def cmd_theme(cfg, args):
     if cfg.get("brightness"):
         lamp.brightness(int(_num(cfg["brightness"], 100)))
     lamp.fade(rgb, ms)
+    _clear_status_cache()
     print("theme %s -> %s" % (theme_name(), rgb_hex(rgb)))
     return 0
 
@@ -2489,6 +2544,7 @@ def cmd_color(cfg, args):
     stop_daemon(quiet=True)
     lamp = Lamp(cfg)
     lamp.fade(hex_rgb(args[0]), int(_num(_opt(args, "--ms", 600), 600)))
+    _clear_status_cache()
     print("-> %s" % rgb_hex(hex_rgb(args[0])))
     return 0
 
@@ -2498,6 +2554,7 @@ def cmd_brightness(cfg, args):
         print("usage: govee-lamp brightness 0-100", file=sys.stderr)
         return 2
     Lamp(cfg).brightness(int(args[0]), force=True)
+    _clear_status_cache()
     print("brightness %s" % args[0])
     return 0
 
@@ -2506,6 +2563,7 @@ def cmd_power(cfg, on):
     if not on:
         stop_daemon(quiet=True)
     Lamp(cfg).power(on)
+    _clear_status_cache()
     # "off" stops the effect daemon, so "on" must bring the persisted mode back;
     # otherwise an off/on cycle leaves the lamps on a solid colour (2026-10-06).
     if on and cfg.get("mode", "theme") != "off":

@@ -22,7 +22,7 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "refreshSec": 5,
+      "refreshSec": 60,
       "showMode": true,
       "glow": true
     },
@@ -32,9 +32,9 @@
         "type": "integer",
         "label": "Refresh interval (seconds)",
         "description": "How often the lamp is asked what colour it is actually showing. Each poll is one UDP round trip on the LAN.",
-        "min": 2,
-        "max": 120,
-        "defaultValue": 5
+        "min": 5,
+        "max": 600,
+        "defaultValue": 60
       },
       {
         "key": "showMode",

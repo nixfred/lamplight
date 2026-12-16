@@ -44,8 +44,8 @@ Item {
   property var devices: []
 
   readonly property int refreshSec: {
-    var n = parseInt(String(settings && settings.refreshSec !== undefined ? settings.refreshSec : 5), 10)
-    return isFinite(n) ? Math.max(2, Math.min(120, n)) : 5
+    var n = parseInt(String(settings && settings.refreshSec !== undefined ? settings.refreshSec : 60), 10)
+    return isFinite(n) ? Math.max(5, Math.min(600, n)) : 60
   }
 
   // Set when a mode is chosen locally, so a poll that left before the CLI
